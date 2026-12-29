@@ -1,0 +1,10 @@
+{
+  "name": "chachengfen-bilibili",
+  "version": "0.1.0",
+  "private": true,
+  "description": "查成分工具 · B站版：由弹幕定位发送者公开账号并生成公开资料画像",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

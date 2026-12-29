@@ -1,0 +1,19 @@
+# 依赖与缓存
+node_modules/
+package-lock.json
+
+# 测试截图与临时文件
+.screenshots/
+*.log
+tmp/
+temp/
+
+# 本地敏感数据（正常运行时在 %LOCALAPPDATA%\ChachengfenApp 下，这里防止误提交）
+session.json
+.env
+.env.*
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
