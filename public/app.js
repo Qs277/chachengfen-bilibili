@@ -25,6 +25,7 @@ const state = {
   space: { mid: '', data: null },
   fav: { bvid: '', busy: false },
   speechScope: 'video',
+  speechJob: { id: null, timer: null },
   pendingSpeech: null,
   float: { open: false, seq: 0, mid: 0 },
   view: 'home',
@@ -348,13 +349,15 @@ function setHomeMode(mode, rid) {
   $$('#homeTabs .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.home === mode));
   loadHome(false);
 }
-async function loadHome(more) {
+async function loadHome(more, refresh) {
   const h = state.home;
   if (h.loading) return;
   h.loading = true;
   const btn = $('#homeMore');
+  const refreshBtn = $('#homeRefresh');
   btn.disabled = true;
   btn.textContent = '加载中…';
+  if (refreshBtn) { refreshBtn.disabled = true; if (refresh) refreshBtn.classList.add('spinning'); }
   if (!more) $('#homeGrid').innerHTML = `<div class="loading-block">正在加载${h.mode === 'ranking' ? '排行榜' : '推荐视频'}…</div>`;
   try {
     if (h.mode === 'ranking') {
@@ -366,9 +369,18 @@ async function loadHome(more) {
       $('#homeGrid').innerHTML = h.list.length
         ? h.list.map(vcardHtml).join('')
         : '<div class="empty-block"><b>排行榜暂时没有数据</b></div>';
+      if (refresh) toast('排行榜已刷新');
     } else {
-      const j = await api('/api/home?pn=' + (h.pn + 1));
-      h.pn += 1;
+      let pn;
+      if (refresh) {
+        // 换一批：随机换一个不同的热门页并打乱顺序，模拟客户端大厅刷新
+        const pool = [1, 2, 3, 4, 5].filter((x) => x !== h.pn);
+        pn = pool[Math.floor(Math.random() * pool.length)] || 1;
+      } else {
+        pn = h.pn + 1;
+      }
+      const j = await api(`/api/home?pn=${pn}${refresh ? '&shuffle=1' : ''}`);
+      h.pn = pn;
       h.list = more ? h.list.concat(j.list) : j.list;
       h.loaded = true;
       h.noMore = Boolean(j.noMore) || !j.list.length;
@@ -376,14 +388,23 @@ async function loadHome(more) {
         ? h.list.map(vcardHtml).join('')
         : '<div class="empty-block"><b>暂无推荐视频</b>请稍后重试</div>';
       btn.classList.toggle('hidden', h.noMore);
+      if (refresh) toast('已刷新大厅');
     }
   } catch (e) {
-    if (!more) $('#homeGrid').innerHTML = `<div class="empty-block"><b>加载失败</b>${esc(e.message)}</div>`;
-    else toast('加载失败：' + e.message);
+    if (refresh) {
+      if (h.list.length) $('#homeGrid').innerHTML = h.list.map(vcardHtml).join('');
+      else $('#homeGrid').innerHTML = `<div class="empty-block"><b>加载失败</b>${esc(e.message)}</div>`;
+      toast('刷新失败：' + e.message);
+    } else if (!more) {
+      $('#homeGrid').innerHTML = `<div class="empty-block"><b>加载失败</b>${esc(e.message)}</div>`;
+    } else {
+      toast('加载失败：' + e.message);
+    }
   } finally {
     h.loading = false;
     btn.disabled = false;
     btn.textContent = '加载更多';
+    if (refreshBtn) { refreshBtn.disabled = false; refreshBtn.classList.remove('spinning'); }
   }
 }
 function ucardHtml(u) {
@@ -468,7 +489,7 @@ function resetPlayer() {
   const v = $('#videoEl');
   try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ }
   $('#dmLayer').innerHTML = '';
-  $('#watchQuality').textContent = '';
+  resetPlayerUI();
   $('#plazaCount').textContent = '';
   playerMsg('正在加载视频…');
   $('#watchActions').innerHTML = '';
@@ -575,10 +596,11 @@ async function loadPlayurl(bvid, cid, token, opts) {
     const segs = j.segments || [];
     if (!segs.length) throw new Error('没有可用的视频流');
     const q = j.quality || 0;
-    $('#watchQuality').textContent = q >= 64 ? '720P' : q >= 32 ? '480P' : '360P';
+    setQualityLabel(q);
     const v = $('#videoEl');
     v.src = segs[0].src;
     v.load();
+    try { v.playbackRate = PLAYER.rate; } catch { /* ignore */ }
     if (o.keepTime > 0) {
       const t = o.keepTime;
       const once = () => { try { v.currentTime = t; } catch { /* ignore */ } v.removeEventListener('loadedmetadata', once); };
@@ -690,6 +712,321 @@ async function doFavTo(item) {
   }
 }
 
+// ---------- 客户端风格播放器控制器 ----------
+const PLAYER = { duration: 0, rate: 1, dmOpacity: 1, dmFontSize: 17, dmArea: 100, dmSpeed: 1, hideTimer: 0, dragging: false, bound: false };
+function setQualityLabel(q) {
+  const key = q >= 64 ? 64 : q >= 32 ? 32 : 16;
+  const btn = $('#pcQualityBtn');
+  if (btn) btn.textContent = key === 64 ? '720P' : key === 32 ? '480P' : '360P';
+  $$('#qualityPanel .pop-opt').forEach((b) => b.classList.toggle('active', Number(b.dataset.qn) === key));
+}
+function updatePlayUI() {
+  const v = $('#videoEl');
+  if (!v) return;
+  const paused = v.paused || v.ended;
+  const icon = $('#pcPlayIcon');
+  if (icon) icon.setAttribute('d', paused ? 'M7 5v14l12-7z' : 'M7 5h4v14H7zM13 5h4v14h-4z');
+  const hasVideo = Boolean(v.currentSrc) && v.readyState >= 1;
+  const center = $('#playerCenter');
+  if (center) center.classList.toggle('hidden', !(hasVideo && paused));
+}
+function updateTimeUI() {
+  const v = $('#videoEl');
+  if (!v) return;
+  const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+  PLAYER.duration = dur;
+  const cur = v.currentTime || 0;
+  const timeEl = $('#pcTime');
+  if (timeEl) timeEl.textContent = `${fmtTime(cur)} / ${fmtTime(dur)}`;
+  const pct = dur > 0 ? Math.min(100, Math.max(0, cur / dur * 100)) : 0;
+  const played = $('#pcPlayed');
+  if (played) played.style.width = pct + '%';
+  const buf = $('#pcBuf');
+  if (buf) {
+    let end = 0;
+    try { const b = v.buffered; if (b && b.length) end = b.end(b.length - 1); } catch { /* ignore */ }
+    buf.style.width = (dur > 0 ? Math.min(100, end / dur * 100) : 0) + '%';
+  }
+}
+function updateVolumeUI() {
+  const v = $('#videoEl');
+  if (!v) return;
+  const eff = v.muted ? 0 : v.volume;
+  const sl = $('#pcVolume');
+  if (sl) sl.value = eff;
+  const btn = $('#pcMuteBtn');
+  if (btn) btn.classList.toggle('muted', eff === 0);
+  const wave = $('#pcVolWave');
+  if (wave) wave.style.display = eff === 0 ? 'none' : 'inline';
+}
+function showControls() {
+  const box = $('#playerBox');
+  if (box) box.classList.remove('hide-controls');
+  clearTimeout(PLAYER.hideTimer);
+  PLAYER.hideTimer = 0;
+}
+function scheduleHideControls() {
+  clearTimeout(PLAYER.hideTimer);
+  PLAYER.hideTimer = setTimeout(() => {
+    const v = $('#videoEl');
+    const anyPopoverOpen = ['#dmSetPanel', '#ratePanel', '#qualityPanel'].some((s) => !$(s).classList.contains('hidden'));
+    if (state.view === 'watch' && v && !v.paused && !PLAYER.dragging && !anyPopoverOpen) {
+      $('#playerBox').classList.add('hide-controls');
+    }
+  }, 2600);
+}
+let noticeTimer = 0;
+function showNotice(text) {
+  const el = $('#playerNotice');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.remove('hidden');
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => el.classList.add('hidden'), 1600);
+}
+function closeAllPanels(except) {
+  ['#dmSetPanel', '#ratePanel', '#qualityPanel'].forEach((s) => {
+    if (s !== except) $(s).classList.add('hidden');
+  });
+}
+function resetPlayerUI() {
+  $('#playerLoading').classList.add('hidden');
+  $('#playerCenter').classList.add('hidden');
+  $('#playerNotice').classList.add('hidden');
+  closeAllPanels();
+  showControls();
+  updateTimeUI();
+  updatePlayUI();
+  updateVolumeUI();
+}
+function togglePlay() {
+  const v = $('#videoEl');
+  if (!v || !v.getAttribute('src')) { toast('还没有加载视频'); return; }
+  if (v.paused) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
+  else v.pause();
+}
+function toggleFullscreen() {
+  const card = $('#playerCard');
+  if (!card) return;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else if (card.requestFullscreen) card.requestFullscreen().catch(() => toast('当前窗口无法进入全屏'));
+}
+async function togglePip() {
+  const v = $('#videoEl');
+  if (!v) return;
+  try {
+    if (document.pictureInPictureElement) await document.exitPictureInPicture();
+    else if (document.pictureInPictureEnabled && v.requestPictureInPicture) await v.requestPictureInPicture();
+    else toast('当前浏览器不支持画中画');
+  } catch { toast('进入画中画失败'); }
+}
+function bindPlayerControls() {
+  if (PLAYER.bound) return;
+  PLAYER.bound = true;
+  const v = $('#videoEl');
+  const box = $('#playerBox');
+
+  v.addEventListener('loadedmetadata', updateTimeUI);
+  v.addEventListener('durationchange', updateTimeUI);
+  v.addEventListener('timeupdate', updateTimeUI);
+  v.addEventListener('progress', updateTimeUI);
+  v.addEventListener('play', () => { updatePlayUI(); closeAllPanels(); scheduleHideControls(); });
+  v.addEventListener('playing', () => { $('#playerLoading').classList.add('hidden'); updatePlayUI(); scheduleHideControls(); });
+  v.addEventListener('pause', () => { updatePlayUI(); showControls(); });
+  v.addEventListener('ended', () => { updatePlayUI(); showControls(); });
+  v.addEventListener('waiting', () => { if (v.currentSrc) $('#playerLoading').classList.remove('hidden'); });
+  v.addEventListener('canplay', () => { $('#playerLoading').classList.add('hidden'); updatePlayUI(); });
+  v.addEventListener('volumechange', updateVolumeUI);
+  v.addEventListener('ratechange', () => {
+    const btn = $('#pcRateBtn');
+    if (btn) btn.textContent = v.playbackRate.toFixed(2).replace(/0$/, '') + 'x';
+  });
+
+  // 画面点击：单击暂停/播放，双击全屏（延迟 220ms 区分）
+  let clickTimer = 0;
+  v.addEventListener('click', () => {
+    if (clickTimer) return;
+    clickTimer = setTimeout(() => { clickTimer = 0; togglePlay(); }, 220);
+  });
+  v.addEventListener('dblclick', (ev) => {
+    ev.preventDefault();
+    if (clickTimer) { clearTimeout(clickTimer); clickTimer = 0; }
+    toggleFullscreen();
+  });
+
+  $('#pcPlayBtn').addEventListener('click', togglePlay);
+  $('#centerPlayBtn').addEventListener('click', (ev) => { ev.stopPropagation(); togglePlay(); });
+
+  // 鼠标活动显示 / 自动隐藏控制栏
+  box.addEventListener('mousemove', () => {
+    const hidden = box.classList.contains('hide-controls');
+    showControls();
+    if (hidden || !v.paused) scheduleHideControls();
+  });
+  box.addEventListener('mouseleave', () => {
+    clearTimeout(PLAYER.hideTimer);
+    PLAYER.hideTimer = setTimeout(() => {
+      const anyPopoverOpen = ['#dmSetPanel', '#ratePanel', '#qualityPanel'].some((s) => !$(s).classList.contains('hidden'));
+      if (state.view === 'watch' && !v.paused && !anyPopoverOpen) box.classList.add('hide-controls');
+    }, 900);
+  });
+
+  // 进度条：悬停时间提示 + 拖动跳转
+  const prog = $('#pcProgress');
+  const tip = $('#pcTip');
+  const ratioAt = (ev) => {
+    const rect = prog.getBoundingClientRect();
+    return { rect, ratio: Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width)) };
+  };
+  const updateTip = (ev) => {
+    const { rect, ratio } = ratioAt(ev);
+    const dur = PLAYER.duration || 0;
+    tip.textContent = fmtTime(ratio * dur);
+    tip.style.left = Math.min(rect.width - 24, Math.max(24, ev.clientX - rect.left)) + 'px';
+  };
+  const seekTo = (ev) => {
+    const { ratio } = ratioAt(ev);
+    if (PLAYER.duration > 0) {
+      try { v.currentTime = ratio * PLAYER.duration; } catch { /* ignore */ }
+      updateTimeUI();
+    }
+  };
+  prog.addEventListener('mousemove', updateTip);
+  prog.addEventListener('pointerdown', (ev) => {
+    if (!PLAYER.duration) return;
+    ev.preventDefault();
+    PLAYER.dragging = true;
+    prog.classList.add('dragging');
+    try { prog.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+    updateTip(ev);
+    seekTo(ev);
+  });
+  prog.addEventListener('pointermove', (ev) => {
+    if (!PLAYER.dragging) return;
+    updateTip(ev);
+    seekTo(ev);
+  });
+  const endDrag = (ev) => {
+    if (!PLAYER.dragging) return;
+    PLAYER.dragging = false;
+    prog.classList.remove('dragging');
+    try { prog.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+    if (!v.paused) scheduleHideControls();
+  };
+  prog.addEventListener('pointerup', endDrag);
+  prog.addEventListener('pointercancel', endDrag);
+
+  // 音量
+  $('#pcVolume').addEventListener('input', (e) => {
+    const val = Number(e.target.value);
+    v.volume = val;
+    v.muted = val === 0;
+    updateVolumeUI();
+  });
+  $('#pcMuteBtn').addEventListener('click', () => {
+    v.muted = !v.muted;
+    if (!v.muted && v.volume === 0) v.volume = 0.5;
+    updateVolumeUI();
+  });
+
+  // 弹幕 / 倍速 / 清晰度 面板
+  const togglePanel = (sel, btn) => {
+    const panel = $(sel);
+    const willOpen = panel.classList.contains('hidden');
+    closeAllPanels(willOpen ? sel : null);
+    panel.classList.toggle('hidden', !willOpen);
+    if (willOpen) { showControls(); clearTimeout(PLAYER.hideTimer); }
+    if (btn) btn.classList.toggle('active', willOpen);
+  };
+  $('#pcDmSetBtn').addEventListener('click', (e) => { e.stopPropagation(); togglePanel('#dmSetPanel'); });
+  $('#pcRateBtn').addEventListener('click', (e) => { e.stopPropagation(); togglePanel('#ratePanel'); });
+  $('#pcQualityBtn').addEventListener('click', (e) => { e.stopPropagation(); togglePanel('#qualityPanel'); });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.pc-popover') && !e.target.closest('#pcDmSetBtn, #pcRateBtn, #pcQualityBtn')) closeAllPanels();
+  });
+
+  $('#ratePanel').addEventListener('click', (e) => {
+    const b = e.target.closest('.pop-opt');
+    if (!b) return;
+    PLAYER.rate = Number(b.dataset.rate) || 1;
+    v.playbackRate = PLAYER.rate;
+    $$('#ratePanel .pop-opt').forEach((x) => x.classList.toggle('active', x === b));
+    $('#pcRateBtn').textContent = b.textContent;
+    closeAllPanels();
+    showNotice('播放速度 ' + b.textContent);
+  });
+  $('#qualityPanel').addEventListener('click', (e) => {
+    const b = e.target.closest('.pop-opt');
+    if (!b) return;
+    const qn = Number(b.dataset.qn) || 64;
+    state.watch.qn = qn;
+    setQualityLabel(qn);
+    closeAllPanels();
+    showNotice('已切换清晰度：' + b.textContent);
+    if (state.watch.bvid && state.watch.cid) {
+      loadPlayurl(state.watch.bvid, state.watch.cid, state.watch.seq, { qn, keepTime: v.currentTime || 0 });
+    }
+  });
+  $('#dmOpacity').addEventListener('input', (e) => {
+    PLAYER.dmOpacity = Number(e.target.value) || 1;
+    $('#dmLayer').style.opacity = PLAYER.dmOpacity;
+  });
+  $('#dmFontsize').addEventListener('input', (e) => {
+    PLAYER.dmFontSize = Number(e.target.value) || 17;
+    $( '#dmLayer').style.fontSize = PLAYER.dmFontSize + 'px';
+  });
+  $('#dmArea').addEventListener('change', (e) => {
+    PLAYER.dmArea = Number(e.target.value) || 100;
+    $('#dmLayer').innerHTML = '';
+  });
+  $('#dmSpeed').addEventListener('input', (e) => {
+    PLAYER.dmSpeed = Number(e.target.value) || 1;
+  });
+
+  // 画中画 / 全屏
+  $('#pcPipBtn').addEventListener('click', togglePip);
+  $('#pcFsBtn').addEventListener('click', toggleFullscreen);
+
+  // 快捷键（观看页、非输入状态）
+  document.addEventListener('keydown', (e) => {
+    if (state.view !== 'watch') return;
+    if (!location.hash.startsWith('#/watch/')) return;
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    if ($('#loginModal') && !$('#loginModal').classList.contains('hidden')) return;
+    if ($('#favModal') && !$('#favModal').classList.contains('hidden')) return;
+    const key = e.key;
+    if (key === ' ' || key === 'Spacebar') {
+      if (t && t.closest && t.closest('button')) return;
+      e.preventDefault();
+      togglePlay();
+    } else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      e.preventDefault();
+      const v2 = $('#videoEl');
+      const d = PLAYER.duration || v2.duration || 0;
+      if (d > 0) v2.currentTime = Math.min(d, Math.max(0, (v2.currentTime || 0) + (key === 'ArrowLeft' ? -5 : 5)));
+    } else if (key === 'ArrowUp' || key === 'ArrowDown') {
+      e.preventDefault();
+      const v2 = $('#videoEl');
+      const delta = key === 'ArrowUp' ? 0.1 : -0.1;
+      v2.muted = false;
+      v2.volume = Math.min(1, Math.max(0, v2.volume + delta));
+      updateVolumeUI();
+      showNotice(`音量 ${Math.round(v2.volume * 100)}%`);
+    } else if (key === 'f' || key === 'F') {
+      toggleFullscreen();
+    } else if (key === 'm' || key === 'M') {
+      v.muted = !v.muted;
+      if (!v.muted && v.volume === 0) v.volume = 0.5;
+      updateVolumeUI();
+    } else if (key === 'd' || key === 'D') {
+      const cb = $('#dmToggle');
+      cb.checked = !cb.checked;
+      cb.dispatchEvent(new Event('change'));
+    }
+  });
+}
+
 // ---------- 弹幕引擎 ----------
 const DM = { raf: 0, lastT: 0, lastIdx: 0, lanes: [], laneCursor: 0 };
 function colorHex(num) {
@@ -751,8 +1088,8 @@ function spawnDanmaku(dm) {
   const layer = $('#dmLayer');
   const W = layer.clientWidth, H = layer.clientHeight;
   if (!W || !H || layer.childElementCount > 45) return;
-  const laneH = 26;
-  const laneCount = Math.max(4, Math.floor((H - 6) / laneH));
+  const laneH = PLAYER.dmFontSize + 10;
+  const laneCount = Math.max(3, Math.floor((H * (PLAYER.dmArea / 100) - 6) / laneH));
   const now = performance.now();
   if (DM.lanes.length !== laneCount) DM.lanes = new Array(laneCount).fill(0);
   let lane = -1;
@@ -767,11 +1104,13 @@ function spawnDanmaku(dm) {
   el.className = 'dm-fly';
   el.textContent = dm.text;
   el.style.top = (lane * laneH + 2) + 'px';
+  el.style.fontSize = PLAYER.dmFontSize + 'px';
+  el.style.lineHeight = (PLAYER.dmFontSize + 6) + 'px';
   const col = colorHex(dm.color);
   if (col !== '#ffffff') el.style.color = col;
   layer.appendChild(el);
   const tw = el.offsetWidth || dm.text.length * 16;
-  const speed = 135 + Math.random() * 40;
+  const speed = (135 + Math.random() * 40) * PLAYER.dmSpeed;
   try {
     const anim = el.animate(
       [{ transform: `translateX(${W}px)` }, { transform: `translateX(${-tw - 6}px)` }],
@@ -870,7 +1209,7 @@ async function loadComments(reset) {
   if (c.loading) return;
   if (reset) {
     c.next = 0; c.isEnd = false; c.loaded = false; c.allCount = 0; c.replies = [];
-    $('#commentList').innerHTML = '';
+    $('#commentList').innerHTML = '<div class="c-closed" id="commentLoading">正在加载评论…</div>';
     $('#loadMoreComments').classList.add('hidden');
   }
   if (c.isEnd && c.loaded) return;
@@ -886,14 +1225,25 @@ async function loadComments(reset) {
     c.isEnd = j.cursor.isEnd;
     if (j.cursor.allCount) c.allCount = j.cursor.allCount;
     $('#commentCount').textContent = c.allCount ? `(${fmtNum(c.allCount)})` : '';
+    const loadingEl = $('#commentLoading');
+    if (loadingEl) loadingEl.remove();
     if (!j.replies.length && !$('#commentList').children.length) {
-      $('#commentList').innerHTML = '<div class="c-closed">这个视频暂时没有可显示的评论（可能评论未开放或接口限制）</div>';
+      const why = j.closed
+        ? `这个视频暂时没有可显示的评论${j.message ? '（' + esc(j.message) + '）' : '（可能评论未开放或接口限制）'}`
+        : '这个视频暂时没有评论';
+      $('#commentList').innerHTML = `<div class="c-closed">${why}</div>`;
     } else {
       $('#commentList').insertAdjacentHTML('beforeend', j.replies.map(commentHtml).join(''));
     }
     btn.classList.toggle('hidden', c.isEnd || !j.replies.length);
   } catch (e) {
-    if (token === state.watch.seq) toast('评论加载失败：' + (e.message || '网络异常'));
+    if (token === state.watch.seq) {
+      const msg = e.message || '网络异常';
+      toast('评论加载失败：' + msg);
+      if (!$('#commentList .comment-item')) {
+        $('#commentList').innerHTML = `<div class="c-closed">评论加载失败：${esc(msg)}<br><button class="btn-mini" id="retryComments" style="margin-top:10px">重新加载评论</button></div>`;
+      }
+    }
   } finally {
     c.loading = false;
     btn.disabled = false;
@@ -1084,9 +1434,24 @@ function initFloatDrag() {
 function setSpeechScope(scope) {
   state.speechScope = scope;
   $$('#speechScope .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.scope === scope));
-  $('#speechLimitField').style.display = scope === 'up' ? 'flex' : 'none';
-  $('#speechTargetLabel').textContent = scope === 'up' ? 'UP 主 UID / 空间链接' : '视频 BV 号 / 链接';
-  $('#speechTarget').placeholder = scope === 'up' ? '例如 391031993 或 space.bilibili.com/391031993' : '例如 BV1GV1ZzUEDn';
+  const isGlobal = scope === 'global';
+  $('#speechLimitField').style.display = (scope === 'up' || isGlobal) ? 'flex' : 'none';
+  const limLabel = $('#speechLimitLabel');
+  if (limLabel) limLabel.textContent = scope === 'up' ? '扫描 UP 主近期投稿数' : '扫描候选视频数';
+  const tip = $('#speechGlobalTip');
+  if (tip) tip.classList.toggle('hidden', !isGlobal);
+  if (isGlobal) {
+    $('#speechTargetLabel').textContent = '候选来源关键词（可选）';
+    $('#speechTarget').placeholder = '留空 = 全站排行榜 + 热门；填写则优先扫该关键词搜到的视频';
+  } else if (scope === 'up') {
+    $('#speechTargetLabel').textContent = 'UP 主 UID / 空间链接';
+    $('#speechTarget').placeholder = '例如 391031993 或 space.bilibili.com/391031993';
+  } else {
+    $('#speechTargetLabel').textContent = '视频 BV 号 / 链接';
+    $('#speechTarget').placeholder = '例如 BV1GV1ZzUEDn';
+  }
+  const sbtn = $('#speechBtn');
+  if (sbtn && !sbtn.disabled) sbtn.textContent = isGlobal ? '开始全站大搜索' : '开始汇总';
 }
 function enterSpeech() {
   const p = state.pendingSpeech;
@@ -1115,10 +1480,92 @@ function goSpeechFor(mid) {
   state.pendingSpeech = { mid: String(mid), bvid, upMid: bvid ? '' : String(mid) };
   navigate('#/speech');
 }
+function stopGlobalSpeechPoll() {
+  if (state.speechJob.timer) {
+    clearInterval(state.speechJob.timer);
+    state.speechJob.timer = null;
+  }
+  state.speechJob.id = null;
+}
+function renderGlobalProgress(p) {
+  const box = $('#speechResult');
+  const done = Number(p.done) || 0;
+  const total = Number(p.total) || 0;
+  const pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0;
+  const cur = p.current;
+  const rows = (p.perVideo || []).slice().reverse().map((v) => {
+    const hits = (v.matchedComments || 0) + (v.danmakuMatched || 0);
+    const right = v.error ? `<span class="warn">${esc(v.error)}</span>`
+      : v.rateLimited ? '<span class="warn">触发限流，已停止</span>'
+      : hits > 0 ? `<b>${hits}</b> 条命中` : '0 命中';
+    return `<div class="gprog-row"><span>《${esc(v.title || v.bvid)}》</span><span>${right}</span></div>`;
+  }).join('');
+  box.innerHTML = `
+    <div class="panel gprog">
+      <div class="gprog-head"><span>${esc(p.message || '正在全站大搜索…')}</span><button class="btn-ghost btn-mini" id="globalStopBtn">停止搜索</button></div>
+      <div class="gprog-bar"><i style="width:${pct}%"></i></div>
+      <div class="gprog-sub">${total ? `已完成 ${done} / ${total} 个候选视频` : '正在收集候选视频'}${cur ? ` · 当前：第 ${done + 1} 个《${esc(cur.title || cur.bvid)}》` : ''} · 每个视频约 30–60 秒</div>
+      ${rows ? `<div class="gprog-list">${rows}</div>` : ''}
+    </div>`;
+}
+async function startGlobalSpeech(mid) {
+  const keyword = $('#speechTarget').value.trim();
+  const limit = Number($('#speechLimit').value) || 10;
+  const btn = $('#speechBtn');
+  const box = $('#speechResult');
+  const oldId = state.speechJob.id;
+  stopGlobalSpeechPoll();
+  if (oldId) {
+    fetch('/api/speech/global/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: oldId }) }).catch(() => {});
+  }
+  btn.disabled = true;
+  btn.textContent = '搜索中…';
+  box.innerHTML = '<div class="speech-loading"><span class="pulse"></span>正在启动全站大搜索…</div>';
+  try {
+    const j = await api('/api/speech/global', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mid, keyword, limit }),
+    });
+    const jobId = j.id;
+    state.speechJob.id = jobId;
+    renderGlobalProgress({ message: '正在收集候选视频…', done: 0, total: 0, perVideo: [] });
+    state.speechJob.timer = setInterval(async () => {
+      if (state.speechJob.id !== jobId) return;
+      try {
+        const st = await api('/api/speech/global/status?id=' + encodeURIComponent(jobId));
+        if (state.speechJob.id !== jobId) return;
+        if (st.state === 'running') {
+          renderGlobalProgress(st.progress || {});
+          return;
+        }
+        stopGlobalSpeechPoll();
+        btn.disabled = false;
+        btn.textContent = '开始全站大搜索';
+        if (st.state === 'done' && st.result) renderSpeech(st.result);
+        else box.innerHTML = `<div class="empty-block"><b>全站大搜索失败</b>${esc(st.error || '未知错误')}</div>`;
+      } catch (e) {
+        stopGlobalSpeechPoll();
+        btn.disabled = false;
+        btn.textContent = '开始全站大搜索';
+        box.innerHTML = `<div class="empty-block"><b>全站大搜索失败</b>${esc(e.message || '网络异常')}</div>`;
+      }
+    }, 1500);
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = '开始全站大搜索';
+    box.innerHTML = `<div class="empty-block"><b>启动失败</b>${esc(e.message || '未知错误')}</div>`;
+  }
+}
 async function runSpeech() {
   const mid = $('#speechMid').value.trim();
   if (!/^\d{1,17}$/.test(mid)) { toast('请输入正确的目标账号 UID'); $('#speechMid').focus(); return; }
   const scope = state.speechScope;
+  if (scope === 'global') {
+    startGlobalSpeech(mid);
+    return;
+  }
+  stopGlobalSpeechPoll();
   let qs = `mid=${encodeURIComponent(mid)}`;
   let scopeDesc = '';
   if (scope === 'video') {
@@ -1152,9 +1599,14 @@ function renderSpeech(res) {
   const s = res.stats;
   const t = res.target;
   const items = res.items || [];
-  const scopeLine = res.scope.type === 'up'
-    ? `UP 主「${esc(res.scope.up ? res.scope.up.name : '')}」的 ${res.scope.videos.length} 个近期投稿`
-    : `视频《${esc((res.scope.videos[0] || {}).title || '')}》`;
+  const scopeLine = res.scope.type === 'global'
+    ? `全站大搜索${res.scope.keyword ? `（关键词「${esc(res.scope.keyword)}」）` : '（全站排行榜 + 热门）'} · 候选 ${res.scope.candidatesTotal || (res.scope.videos || []).length} 个视频${res.scope.stopped ? ' · 已手动停止' : ''}`
+    : res.scope.type === 'up'
+      ? `UP 主「${esc(res.scope.up ? res.scope.up.name : '')}」的 ${res.scope.videos.length} 个近期投稿`
+      : `视频《${esc((res.scope.videos[0] || {}).title || '')}》`;
+  const globalVideos = res.scope.type === 'global' && (res.scope.videos || []).length
+    ? `<details class="gdetails"><summary>查看已扫描的 ${res.scope.videos.length} 个候选视频</summary><div class="gprog-list">${res.scope.videos.map((v) => `<div class="gprog-row"><span>《${esc(v.title || v.bvid)}》${v.source ? ` · ${esc(v.source)}` : ''}${v.error ? ' · ' + esc(v.error) : ''}${v.rateLimited ? ' · 被限流跳过' : ''}</span><span>${v.matched ? `<b>${v.matched}</b> 条命中` : '0 命中'}</span></div>`).join('')}</div></details>`
+    : '';
   const badgeOf = (it) => (it.type === 'danmaku' ? ['弹幕', 'danmaku'] : it.type === 'subComment' ? ['楼中楼回复', 'subcomment'] : ['评论', 'comment']);
   const rows = items.map((it) => {
     const [label, cls] = badgeOf(it);
@@ -1176,7 +1628,8 @@ function renderSpeech(res) {
   box.innerHTML = `
     <div class="speech-summary">
       <div class="speech-summary-main">找到 <b>${res.itemsTotal}</b> 条 <b>${esc(t.name)}</b>（UID ${t.mid}）的公开发言：弹幕 <b>${s.danmakuMatched}</b> 条，评论 <b>${s.matchedComments}</b> 条（含楼中楼）。</div>
-      <div class="speech-summary-sub">范围：${scopeLine} · 共扫描主评论 ${s.topComments} 条、楼中楼 ${s.subScanned} 条、弹幕 ${s.danmakuScanned} 条 · 耗时 ${(s.elapsedMs / 1000).toFixed(1)}s${s.truncated ? ' · <span class="warn">部分视频评论过多已截断</span>' : ''}${s.errors ? ` · <span class="warn">有 ${s.errors} 页请求失败</span>` : ''}</div>
+      <div class="speech-summary-sub">范围：${scopeLine} · 共扫描主评论 ${s.topComments} 条、楼中楼 ${s.subScanned} 条、弹幕 ${s.danmakuScanned} 条 · 耗时 ${(s.elapsedMs / 1000).toFixed(1)}s${s.rateLimited ? ' · <span class="warn">触发B站限流，结果不完整，请等 1–2 分钟后重试</span>' : ''}${s.truncated ? ' · <span class="warn">部分视频评论过多已截断或提前停止</span>' : ''}${s.errors ? ` · <span class="warn">有 ${s.errors} 次请求失败</span>` : ''}</div>
+      ${globalVideos}
     </div>
     ${items.length
       ? `<div class="speech-list">${rows}</div>`
@@ -1566,6 +2019,7 @@ function bindEvents() {
   };
   $('#homeGrid').addEventListener('click', cardClick);
   $('#homeMore').addEventListener('click', () => loadHome(true));
+  $('#homeRefresh').addEventListener('click', () => loadHome(false, true));
   $('#homeTabs').addEventListener('click', (e) => {
     const b = e.target.closest('.seg-btn');
     if (b && b.dataset.home !== state.home.mode) setHomeMode(b.dataset.home);
@@ -1651,13 +2105,7 @@ function bindEvents() {
     const it = e.target.closest('.rel-item[data-bvid]');
     if (it) navigate('#/watch/' + it.dataset.bvid);
   });
-  $('#qualitySelect').addEventListener('change', (e) => {
-    state.watch.qn = Number(e.target.value) || 64;
-    if (state.watch.bvid && state.watch.cid) {
-      const v = $('#videoEl');
-      loadPlayurl(state.watch.bvid, state.watch.cid, state.watch.seq, { qn: state.watch.qn, keepTime: v.currentTime || 0 });
-    }
-  });
+  bindPlayerControls();
   const sendDanmakuNow = async () => {
     if (!state.me || !state.me.isLogin) { openLogin(); return; }
     const inp = $('#dmSendInput');
@@ -1718,6 +2166,7 @@ function bindEvents() {
   $('#loadMoreComments').addEventListener('click', () => loadComments(false));
   // 评论：点名字 / 头像 / 查看成分 / 展开回复
   $('#commentList').addEventListener('click', (e) => {
+    if (e.target.id === 'retryComments') { loadComments(true); return; }
     const more = e.target.closest('.c-more');
     if (more) {
       const box = more.closest('.c-replies');
@@ -1862,6 +2311,16 @@ function bindEvents() {
     if (b) setSpeechScope(b.dataset.scope);
   });
   $('#speechBtn').addEventListener('click', runSpeech);
+  $('#speechResult').addEventListener('click', async (e) => {
+    if (e.target.id !== 'globalStopBtn') return;
+    const id = state.speechJob.id;
+    if (!id) return;
+    e.target.disabled = true;
+    e.target.textContent = '正在停止…';
+    try {
+      await api('/api/speech/global/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+    } catch { /* ignore */ }
+  });
   $('#speechTarget').addEventListener('keydown', (e) => { if (e.key === 'Enter') runSpeech(); });
   $('#speechMid').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#speechTarget').focus(); });
 }

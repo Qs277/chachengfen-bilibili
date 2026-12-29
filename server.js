@@ -9,7 +9,7 @@ const bili = require('./lib/bili');
 const session = require('./lib/session');
 const { resolveHash } = require('./lib/crack');
 const { buildProfile, aiSummarize, llmConfig } = require('./lib/profile');
-const { scanSpeech } = require('./lib/speech');
+const { scanSpeech, scanGlobal } = require('./lib/speech');
 const client = require('./lib/client');
 const cdp = require('./lib/cdp');
 
@@ -76,12 +76,26 @@ function normMember(r) {
 }
 
 // 评论区接口：携带 buvid Cookie 会被 B 站降级为仅返回 3 条，这里用匿名请求
+const globalSpeechJobs = new Map();
+
 async function plainJson(u) {
   const res = await fetch(u, {
-    headers: { 'User-Agent': session.UA, Referer: 'https://www.bilibili.com/' },
+    headers: {
+      'User-Agent': session.UA,
+      Referer: 'https://www.bilibili.com/',
+      Accept: 'application/json, text/plain, */*',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+    },
     signal: AbortSignal.timeout(15000),
   });
-  return res.json();
+  const text = await res.text();
+  let j = null;
+  try { j = JSON.parse(text); } catch { /* B站风控时可能返回 HTML 页面 */ }
+  if (res.status === 412 || (j && (j.code === -412 || j.code === -352 || j.code === -799))) {
+    throw Object.assign(new Error('B站暂时限制了请求（412 风控），请等 1–2 分钟后再试'), { status: 429 });
+  }
+  if (!j) throw Object.assign(new Error('B站接口返回异常（非 JSON），请稍后重试'), { status: 502 });
+  return j;
 }
 
 function normReply(r) {
@@ -156,7 +170,14 @@ async function handleApi(req, res, url) {
     const pn = Math.max(1, parseInt(url.searchParams.get('pn') || '1', 10) || 1);
     const j = await session.getJson(`https://api.bilibili.com/x/web-interface/popular?ps=24&pn=${pn}`);
     if (j.code !== 0) throw new Error(j.message || '获取推荐失败');
-    const list = (j.data?.list || []).map(v => ({
+    const rawList = (j.data?.list || []).slice();
+    if (url.searchParams.get('shuffle') === '1') {
+      for (let i = rawList.length - 1; i > 0; i--) {
+        const k = Math.floor(Math.random() * (i + 1));
+        [rawList[i], rawList[k]] = [rawList[k], rawList[i]];
+      }
+    }
+    const list = rawList.map(v => ({
       bvid: v.bvid,
       title: v.title,
       pic: bili.fixUrl(v.pic || ''),
@@ -279,7 +300,12 @@ async function handleApi(req, res, url) {
     const next = String(url.searchParams.get('next') || '0');
     const mode = String(url.searchParams.get('mode') || '3');
     const j = await plainJson(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${video.aid}&mode=${mode}&next=${encodeURIComponent(next)}&ps=20`);
-    if (j.code !== 0) return sendJson(res, 200, { cursor: { next: 0, isEnd: true, allCount: 0 }, replies: [], closed: true });
+    if (j.code !== 0) {
+      return sendJson(res, 200, {
+        cursor: { next: 0, isEnd: true, allCount: 0 }, replies: [], closed: true,
+        message: j.message || '',
+      });
+    }
     const c = j.data?.cursor || {};
     const replies = (j.data?.replies || []).filter(Boolean).map(normReply);
     return sendJson(res, 200, {
@@ -416,6 +442,62 @@ async function handleApi(req, res, url) {
     if (!/^\d{1,17}$/.test(mid)) return sendJson(res, 400, { error: 'UID 格式不正确' });
     const result = await aiSummarize(mid);
     return sendJson(res, 200, result);
+  }
+
+  // 全站大搜索：后台任务 + 进度轮询
+  if (req.method === 'POST' && p === '/api/speech/global') {
+    const body = await readBody(req);
+    const mid = String(body.mid || '');
+    if (!/^\d{1,17}$/.test(mid)) return sendJson(res, 400, { error: '目标账号 UID 格式不正确' });
+    const keyword = String(body.keyword || '').trim().slice(0, 40);
+    const limit = Math.min(20, Math.max(1, parseInt(body.limit, 10) || 10));
+    // 清理 30 分钟前的旧任务
+    const nowTs = Date.now();
+    for (const [k, j] of globalSpeechJobs) {
+      if (j.state !== 'running' && nowTs - (j.finishedAt || j.createdAt) > 30 * 60 * 1000) globalSpeechJobs.delete(k);
+    }
+    const job = {
+      id: 'g' + nowTs.toString(36) + Math.random().toString(36).slice(2, 7),
+      state: 'running',
+      createdAt: nowTs,
+      finishedAt: 0,
+      cancelRequested: false,
+      progress: { stage: 'collect', message: '正在收集候选视频…', done: 0, total: 0, current: null, perVideo: [] },
+      result: null,
+      error: '',
+    };
+    globalSpeechJobs.set(job.id, job);
+    scanGlobal(mid, { keyword, limit, shouldStop: () => job.cancelRequested }, (prog) => {
+      job.progress = prog;
+    }).then((result) => {
+      job.result = result;
+      job.state = 'done';
+    }).catch((e) => {
+      job.error = e.message || '全站大搜索失败';
+      job.state = 'error';
+    }).finally(() => {
+      job.finishedAt = Date.now();
+    });
+    return sendJson(res, 200, { id: job.id });
+  }
+  if (req.method === 'GET' && p === '/api/speech/global/status') {
+    const id = String(url.searchParams.get('id') || '');
+    const job = globalSpeechJobs.get(id);
+    if (!job) return sendJson(res, 404, { error: '搜索任务不存在或已过期' });
+    return sendJson(res, 200, {
+      id: job.id,
+      state: job.state,
+      progress: job.progress,
+      result: job.result,
+      error: job.error,
+      elapsedMs: Date.now() - job.createdAt,
+    });
+  }
+  if (req.method === 'POST' && p === '/api/speech/global/cancel') {
+    const body = await readBody(req);
+    const job = globalSpeechJobs.get(String(body.id || ''));
+    if (job && job.state === 'running') job.cancelRequested = true;
+    return sendJson(res, 200, { ok: true });
   }
 
   if (req.method === 'GET' && p === '/api/speech') {
